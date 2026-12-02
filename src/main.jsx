@@ -1,10 +1,11 @@
 import React, { useEffect, useMemo, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
-  Bell, ChevronDown, ChevronRight, CircleHelp, Clock3, Home, MapPin,
-  Moon, Plus, Search, Settings, Share2, Sun, Trash2, X, Zap, ZapOff,
+  Bell, ChevronDown, ChevronRight, Clock3, Home, MapPin,
+  Moon, Plus, RefreshCw, Search, Settings, Share2, Sun, Trash2, X, Zap, ZapOff,
 } from 'lucide-react'
 import './styles.css'
+import { getPowerChangeText } from './schedule.js'
 
 const STORAGE = {
   addresses: 'svitlo.addresses',
@@ -39,6 +40,26 @@ function App() {
   const [streetSelected, setStreetSelected] = useState(false)
   const [house, setHouse] = useState('')
   const [activeDay, setActiveDay] = useState('today')
+  const [notificationPermission, setNotificationPermission] = useState(
+    typeof Notification === 'undefined' ? 'unsupported' : Notification.permission,
+  )
+  const [notificationLoading, setNotificationLoading] = useState(false)
+  const [scheduleChanges, setScheduleChanges] = useState(true)
+  const [outage30, setOutage30] = useState(true)
+  const [notificationEnabled, setNotificationEnabled] = useState(false)
+  const [notificationAddresses, setNotificationAddresses] = useState(null)
+  const [isOffline, setIsOffline] = useState(!navigator.onLine)
+
+  useEffect(() => {
+    const goOnline = () => setIsOffline(false)
+    const goOffline = () => setIsOffline(true)
+    window.addEventListener('online', goOnline)
+    window.addEventListener('offline', goOffline)
+    return () => {
+      window.removeEventListener('online', goOnline)
+      window.removeEventListener('offline', goOffline)
+    }
+  }, [])
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme
@@ -56,6 +77,42 @@ function App() {
   useEffect(() => {
     localStorage.setItem(STORAGE.schedules, JSON.stringify(schedules))
   }, [schedules])
+
+  useEffect(() => {
+    if (!('serviceWorker' in navigator) || !addresses.length) return
+    navigator.serviceWorker.ready.then(async (registration) => {
+      const subscription = await registration.pushManager.getSubscription()
+      if (!subscription) return
+      setNotificationEnabled(true)
+      const response = await fetch(`/api/notifications/settings?endpoint=${encodeURIComponent(subscription.endpoint)}`)
+      if (!response.ok) return
+      const settings = await response.json()
+      if (settings) {
+        setScheduleChanges(settings.scheduleChanges !== false)
+        setOutage30(settings.outage30 !== false)
+        setNotificationAddresses(settings.addresses?.map((address) => address.id) || null)
+      }
+    }).catch(() => {})
+  }, [addresses])
+
+  useEffect(() => {
+    if (!notificationEnabled || !('serviceWorker' in navigator)) return
+    navigator.serviceWorker.ready.then(async (registration) => {
+      const subscription = await registration.pushManager.getSubscription()
+      if (!subscription) return
+      await fetch('/api/notifications/subscribe', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          subscription,
+          addresses: notificationAddresses === null
+            ? addresses
+            : addresses.filter((address) => notificationAddresses.includes(address.id)),
+          options: { scheduleChanges, outage30 },
+        }),
+      })
+    }).catch(() => {})
+  }, [notificationAddresses, notificationEnabled])
 
   useEffect(() => {
     if (!addresses.length) return
@@ -194,10 +251,103 @@ function App() {
     })
   }
 
+  const [refreshing, setRefreshing] = useState(false)
+
+  const refreshSchedule = async () => {
+    if (!activeAddress || refreshing) return
+    setRefreshing(true)
+    try {
+      const response = await fetch('/api/dtek/address', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' },
+        body: JSON.stringify({ ...activeAddress, refresh: true }),
+      })
+      const data = await response.json()
+      if (!response.ok) throw new Error(data.error || 'Не вдалося оновити графік')
+      setSchedules((current) => ({ ...current, [activeAddress.id]: { ...data, fetchedAt: Date.now() } }))
+    } finally {
+      setRefreshing(false)
+    }
+  }
+
   const shareApp = async () => {
     const shareData = { title: 'Світло', text: 'Актуальні графіки відключень', url: window.location.href }
     if (navigator.share) await navigator.share(shareData)
     else if (navigator.clipboard) await navigator.clipboard.writeText(window.location.href)
+  }
+
+  function base64UrlToUint8Array(base64Url) {
+    const padding = '='.repeat((4 - base64Url.length % 4) % 4)
+    const base64 = (base64Url + padding).replace(/-/g, '+').replace(/_/g, '/')
+    const raw = atob(base64)
+    return Uint8Array.from([...raw].map((character) => character.charCodeAt(0)))
+  }
+
+  const configureNotifications = async (enabled) => {
+    if (!('serviceWorker' in navigator) || typeof Notification === 'undefined') {
+      setNotificationPermission('unsupported')
+      return
+    }
+    setNotificationLoading(true)
+    try {
+      const registration = await navigator.serviceWorker.ready
+      let subscription = await registration.pushManager.getSubscription()
+      if (enabled) {
+        const permission = await Notification.requestPermission()
+        setNotificationPermission(permission)
+        if (permission !== 'granted') return
+        const keyResponse = await fetch('/api/notifications/vapid-public-key')
+        const { publicKey } = await keyResponse.json()
+        subscription = await registration.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: base64UrlToUint8Array(publicKey),
+        })
+        await fetch('/api/notifications/subscribe', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            subscription,
+            addresses: notificationAddresses === null
+              ? addresses
+              : addresses.filter((address) => notificationAddresses.includes(address.id)),
+            options: { scheduleChanges, outage30 },
+          }),
+        })
+        setNotificationEnabled(true)
+      } else if (subscription) {
+        await fetch('/api/notifications/unsubscribe', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ endpoint: subscription.endpoint }),
+        })
+        await subscription.unsubscribe()
+        setNotificationEnabled(false)
+      }
+    } finally {
+      setNotificationLoading(false)
+    }
+  }
+
+  const updateNotificationOptions = async (options) => {
+    setScheduleChanges(options.scheduleChanges)
+    setOutage30(options.outage30)
+    if (!notificationEnabled) return
+    try {
+      const registration = await navigator.serviceWorker.ready
+      const subscription = await registration.pushManager.getSubscription()
+      if (!subscription) return
+      await fetch('/api/notifications/subscribe', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          subscription,
+          addresses: notificationAddresses === null
+            ? addresses
+            : addresses.filter((address) => notificationAddresses.includes(address.id)),
+          options,
+        }),
+      })
+    } catch {}
   }
 
   const hours = activeSchedule?.[activeDay] || null
@@ -210,6 +360,8 @@ function App() {
     : currentHour?.state === 'maybe' ? 'Можливе відключення'
     : 'Світло є'
 
+  const todayHours = activeSchedule?.today || null
+  const powerChangeText = getPowerChangeText(todayHours, new Date())
   const scheduleForStats = activeSchedule?.[activeDay] || []
   const lightMinutes = scheduleForStats.reduce((total, item) => {
     if (item.on) return total + 60
@@ -220,13 +372,18 @@ function App() {
 
   return (
     <div className="app">
+      {isOffline && (
+        <div className="offline-banner" role="status">
+          Працює офлайн. Показано останні збережені дані.
+        </div>
+      )}
       <header className="topbar">
         <button className="brand" onClick={() => setActiveDay('today')} aria-label="Головна">
           <span className="brand-mark"><Zap size={20} fill="currentColor" /></span><span>Світло</span>
         </button>
         <button className="city-button" onClick={() => setAddressOpen(true)}><MapPin size={18} /><span>{activeAddress?.city?.replace(/^(м\.|с\.|смт |с-ще )/, '') || 'Дніпропетровщина'}</span><ChevronDown size={16} /></button>
         <div className="header-actions">
-          <button className="icon-button" aria-label="Сповіщення"><Bell size={20} /></button>
+          <button className="icon-button" onClick={() => setSettingsOpen(true)} aria-label="Сповіщення"><Bell size={20} /></button>
           <button className="icon-button" onClick={() => setSettingsOpen(true)} aria-label="Налаштування"><Settings size={20} /></button>
         </div>
       </header>
@@ -267,11 +424,11 @@ function App() {
                 </div>
                 <div>
                   <p>{activeAddress ? currentStatus : 'Додайте адресу'}</p>
-                  <span>{activeAddress ? activeSchedule?.queue || 'Завантаження...' : 'Щоб побачити відключення'}</span>
+                  <span>{activeAddress ? powerChangeText : 'Щоб побачити відключення'}</span>
                 </div>
               </div>
               <div className="status-footer">
-                <span>{activeSchedule?.queue || '—'}</span>
+                <span>{activeAddress ? powerChangeText : '—'}</span>
                 <button onClick={() => setAddressOpen(true)}>Змінити адресу <ChevronRight size={16} /></button>
               </div>
             </article>
@@ -282,7 +439,9 @@ function App() {
                   <span className="eyebrow">Графік відключень</span>
                   <h2>{activeDay === 'today' ? 'Сьогодні' : 'Завтра'}</h2>
                 </div>
-                <button className="more-button" aria-label="Інформація"><CircleHelp size={20} /></button>
+                <button className={`more-button ${refreshing ? 'refreshing' : ''}`} onClick={refreshSchedule} disabled={refreshing || !activeAddress} aria-label="Оновити дані ДТЕК" title="Оновити дані ДТЕК">
+                  <RefreshCw size={20} />
+                </button>
               </div>
               <div className="date-list two">
                 <button className={`date-chip ${activeDay === 'today' ? 'active' : ''}`} onClick={() => setActiveDay('today')}>
@@ -482,6 +641,66 @@ function App() {
                 <button className={theme === 'light' ? 'active' : ''} onClick={() => theme !== 'light' && switchTheme()}><Sun size={18} />Світла</button>
                 <button className={theme === 'dark' ? 'active' : ''} onClick={() => theme !== 'dark' && switchTheme()}><Moon size={18} />Темна</button>
               </div>
+            </div>
+
+            <div className="settings-section notification-section">
+              <span className="settings-label">Сповіщення про графік</span>
+              {notificationPermission === 'unsupported' ? (
+                <p>Push-сповіщення не підтримуються цим браузером.</p>
+              ) : (
+                <>
+                  <button
+                    className="notification-toggle"
+                    disabled={notificationLoading}
+                    onClick={() => configureNotifications(!notificationEnabled)}
+                  >
+                    {notificationLoading ? 'Налаштовуємо…' : notificationEnabled ? 'Вимкнути сповіщення' : 'Увімкнути сповіщення'}
+                  </button>
+                  {notificationEnabled && (
+                    <>
+                      {addresses.length > 0 && (
+                        <div className="notification-addresses">
+                          <span>Адреси для сповіщень</span>
+                          {addresses.map((address) => {
+                            const selected = notificationAddresses === null || notificationAddresses.includes(address.id)
+                            return (
+                              <label className="notification-option" key={address.id}>
+                                <input
+                                  type="checkbox"
+                                  checked={selected}
+                                  onChange={(event) => {
+                                    const next = event.target.checked
+                                      ? [...new Set([...(notificationAddresses || addresses.map((item) => item.id)), address.id])]
+                                      : (notificationAddresses || addresses.map((item) => item.id)).filter((id) => id !== address.id)
+                                    setNotificationAddresses(next)
+                                  }}
+                                />
+                                <span>{address.city}, {address.street}, {address.house}</span>
+                              </label>
+                            )
+                          })}
+                        </div>
+                      )}
+                      <label className="notification-option">
+                        <input
+                          type="checkbox"
+                          checked={scheduleChanges}
+                          onChange={(event) => updateNotificationOptions({ scheduleChanges: event.target.checked, outage30 })}
+                        />
+                        <span>Зміна графіку для збережених адрес</span>
+                      </label>
+                      <label className="notification-option">
+                        <input
+                          type="checkbox"
+                          checked={outage30}
+                          onChange={(event) => updateNotificationOptions({ scheduleChanges, outage30: event.target.checked })}
+                        />
+                        <span>Вимкнення світла через 30 хвилин</span>
+                      </label>
+                    </>
+                  )}
+                </>
+              )}
             </div>
 
             <div className="settings-section install-section">

@@ -34,6 +34,7 @@ function rawObject(text, name) {
 
 async function session() {
   const page = await fetch(`${BASE}/ua/shutdowns`, { headers: { 'User-Agent': 'Svitlo-PWA/1.0' }, signal: AbortSignal.timeout(15000) })
+  if (!page.ok) throw new Error(`ДТЕК повернув помилку ${page.status}`)
   const html = await page.text()
   const csrf = html.match(/<meta name="csrf-token" content="([^"]+)"/)?.[1]
   if (!csrf) throw new Error('Не вдалося отримати захист сесії ДТЕК')
