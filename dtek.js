@@ -33,31 +33,47 @@ function rawObject(text, name) {
 }
 
 async function session() {
-  let page
-  let html
-  for (let attempt = 0; attempt < 2; attempt++) {
-    page = await fetch(`${BASE}/ua/shutdowns`, {
+  const paths = [
+    `${BASE}/ua/shutdowns`,
+    'https://dtek-dnem.com.ua/ua/shutdowns',
+    `${BASE}/ua/shutdowns/`,
+  ]
+  let lastStatus = null
+
+  for (const url of paths) {
+    let page
+    let html
+    try {
+      page = await fetch(url, {
       headers: {
         'User-Agent': 'Svitlo-PWA/1.0',
+        'Accept': 'text/html,application/xhtml+xml',
+        'Accept-Language': 'uk-UA,uk;q=0.9',
       },
       redirect: 'follow',
       signal: AbortSignal.timeout(15000),
-    })
-    if (!page.ok) throw new Error(`ДТЕК повернув помилку ${page.status}`)
-    html = await page.text()
+      })
+      lastStatus = page.status
+      if (!page.ok) continue
+      html = await page.text()
 
-    const csrf =
-      html.match(/<meta\s+name=["']csrf-token["'][^>]*content=["']([^"']+)["']/i)?.[1] ||
-      html.match(/<meta\s+[^>]*content=["']([^"']+)["'][^>]*name=["']csrf-token["']/i)?.[1] ||
-      html.match(/<input[^>]+name=["']_csrf-dtek-dnem["'][^>]+value=["']([^"']+)["']/i)?.[1]
-    if (csrf) {
-      const cookies = cookiesFrom(page)
-      return { html, csrf, cookies }
+      const csrf =
+        html.match(/<meta\s+name=["']csrf-token["'][^>]*content=["']([^"']+)["']/i)?.[1] ||
+        html.match(/<meta\s+[^>]*content=["']([^"']+)["'][^>]*name=["']csrf-token["']/i)?.[1] ||
+        html.match(/<input[^>]+name=["']_csrf-dtek-dnem["'][^>]+value=["']([^"']+)["']/i)?.[1]
+      if (csrf) {
+        const cookies = cookiesFrom(page)
+        return { html, csrf, cookies }
+      }
+      console.warn(`DTEK session: ${page.status}, no CSRF, ${html.length} bytes`)
+    } catch (error) {
+      console.warn(`DTEK session request failed: ${error.message}`)
     }
-    if (attempt === 0) await new Promise((resolve) => setTimeout(resolve, 1000))
   }
 
-  throw new Error('Не вдалося отримати захист сесії ДТЕК')
+  throw new Error(lastStatus
+    ? `Не вдалося отримати захист сесії ДТЕК (останній HTTP ${lastStatus})`
+    : 'Не вдалося підключитися до сервісу ДТЕК')
 }
 
 export async function getCatalog() {
