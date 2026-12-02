@@ -65,7 +65,8 @@ async function session() {
         const cookies = cookiesFrom(page)
         return { html, csrf, cookies }
       }
-      console.warn(`DTEK session: ${page.status}, no CSRF, ${html.length} bytes`)
+      const preview = html.replace(/\s+/g, ' ').slice(0, 160)
+      console.warn(`DTEK session: ${page.status}, no CSRF, ${html.length} bytes, preview="${preview}"`)
     } catch (error) {
       console.warn(`DTEK session request failed: ${error.message}`)
     }
